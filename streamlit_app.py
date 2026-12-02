@@ -1,7 +1,8 @@
-
+import time
 import json
 import requests
 import streamlit as st
+import logging
 
 
 # ==================================================
@@ -54,6 +55,8 @@ DEFAULTS = {
 
     # Application status
     "error": None,
+    "generation_notice": None,
+    "new_blog_pending": False,
     "generation_started": False,
     "workflow_waiting_for_review": False,
     "router_needs_research": None,
@@ -713,6 +716,58 @@ div[data-testid="stPopoverBody"]:has(.markdown-assistant-heading) code {
 """, unsafe_allow_html=True)
 
 
+def show_user_friendly_error(error, action="complete your request"):
+
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return (
+            "We're having trouble connecting to our server. "
+            "Please try again in a few moments."
+        )
+
+    elif isinstance(error, requests.exceptions.Timeout):
+        return (
+            "The request is taking longer than expected. "
+            "Please try again."
+        )
+
+    elif isinstance(error, requests.exceptions.HTTPError):
+
+        status_code = (
+            error.response.status_code
+            if error.response is not None
+            else None
+        )
+
+        error_messages = {
+            400: "Some of the information you entered is invalid. Please check and try again.",
+            401: "Your email or password is incorrect. Please check your details and try again.",
+            403: "You don't have permission to perform this action.",
+            404: "We couldn't find what you're looking for.",
+            409: "This email is already registered. Please log in instead.",
+            422: "Please check the information you entered and try again.",
+            500: "Something went wrong on our end. Please try again later.",
+            503: "Our service is temporarily unavailable. Please try again later."
+        }
+
+        return error_messages.get(
+            status_code,
+            f"We couldn't {action}. Please try again later."
+        )
+
+    return f"We couldn't {action}. Please try again later."
+
+
+def show_temporary_error(message, duration=3):
+    """Display an error message temporarily."""
+
+    error_placeholder = st.empty()
+    error_placeholder.error(message)
+
+    time.sleep(duration)
+
+    error_placeholder.empty()
+
+
 # ==================================================
 # AUTHENTICATION
 # ==================================================
@@ -725,47 +780,173 @@ def api_headers():
     return {"Authorization": f"Bearer {token}"}
 
 
-def clear_authentication():
-    """Clear the local JWT and user-specific UI state on logout."""
-    st.session_state.access_token = None
-    st.session_state.authenticated = False
-    st.session_state.user = None
-    st.session_state.auth_error = None
-    st.session_state.auth_success = None
 
-    # Clear user-specific chatbot and workflow state from this browser session.
+def api_request(method, url, **kwargs):
+    """Send API request and refresh expired access token automatically."""
+
+    headers = kwargs.pop("headers", {}) or {}
+    headers.update(api_headers())
+    
+
+    # First API request
+    response = requests.request(
+        method,
+        url,
+        headers=headers,
+        **kwargs
+    )
+
+    print("ORIGINAL API STATUS:", response.status_code)
+
+    if response.status_code != 401:
+        return response
+
+    print("ACCESS TOKEN EXPIRED. STARTING REFRESH...")
+
+    refresh_token = st.session_state.get("refresh_token")
+
+    if not refresh_token:
+        print("REFRESH TOKEN NOT FOUND")
+        clear_authentication()
+        return response
+
+    try:
+        # Request new tokens
+        refresh_start = time.perf_counter()
+
+        refresh_response = requests.post(
+            f"{AUTH_API_URL}/refresh",
+            json={"refresh_token": refresh_token},
+            timeout=20
+        )
+
+        refresh_duration = time.perf_counter() - refresh_start
+
+        print(f"REFRESH API TIME: {refresh_duration:.2f} seconds")
+
+        print("REFRESH API STATUS:", refresh_response.status_code)
+
+        refresh_response.raise_for_status()
+
+        token_data = refresh_response.json()
+
+        new_access_token = token_data.get("access_token")
+        new_refresh_token = token_data.get("refresh_token")
+
+        if not new_access_token or not new_refresh_token:
+            raise ValueError("Refresh response did not contain both tokens.")
+
+        # Save new tokens
+        st.session_state.access_token = new_access_token
+        st.session_state.refresh_token = new_refresh_token
+
+        print("NEW TOKENS SAVED SUCCESSFULLY")
+
+        # Retry original request
+        headers.update(api_headers())
+
+        retry_response = requests.request(
+            method,
+            url,
+            headers=headers,
+            **kwargs
+        )
+
+        print("RETRY API STATUS:", retry_response.status_code)
+
+        return retry_response
+
+    except (requests.RequestException, ValueError) as exc:
+        print("TOKEN REFRESH FAILED:", exc)
+        clear_authentication()
+        return response
+
+
+
+def clear_user_data():
+    """Clear account-specific cached data and active UI state."""
+    st.session_state.my_blogs = None
+    st.session_state.selected_blog_id = None
+
     st.session_state.chat_documents = []
     st.session_state.selected_chat_file_id = None
     st.session_state.chat_messages = []
     st.session_state.chat_documents_loaded = False
     st.session_state.chat_error = None
-    # Clear persistent chatbot conversation state
     st.session_state.chat_conversations = {}
     st.session_state.chat_messages_by_file = {}
     st.session_state.pending_chat_jobs = {}
+
     st.session_state.thread_id = None
+    st.session_state.job_status = None
+    st.session_state.last_event_id = 0
     st.session_state.review_plan = None
+    st.session_state.review_submitted = False
+    st.session_state.edit_mode = False
+    st.session_state.completed_stages = []
+    st.session_state.current_stage = None
     st.session_state.generated_blog = None
     st.session_state.draft_blog = None
+    st.session_state.sections_prepared = False
+    st.session_state.draft_preparing = False
+    st.session_state.critique_started = False
+    st.session_state.critique_score = None
+    st.session_state.critique_completed = False
+    st.session_state.generation_started = False
+    st.session_state.workflow_waiting_for_review = False
+    st.session_state.generation_notice = None
+    st.session_state.new_blog_pending = False
+    st.session_state.router_needs_research = None
+    st.session_state.researched_urls = []
+    st.session_state.section_tasks = []
+    st.session_state.section_progress = {}
+    st.session_state.scroll_to_progress = False
+    st.session_state.clear_topic_on_next_run = True
+    st.session_state.processing_job_events = False
+    st.session_state.error = None
+    st.session_state.generation_notice = None
+    st.session_state.new_blog_pending = False
+
+
+def clear_authentication():
+    """Clear the local JWT and user-specific UI state on logout."""
+    st.session_state.access_token = None
+    st.session_state.refresh_token = None
+    st.session_state.authenticated = False
+    st.session_state.user = None
+    st.session_state.auth_error = None
+    st.session_state.auth_success = None
+    clear_user_data()
 
 
 def login_user(email, password):
     """Authenticate against POST /api/auth/login and save the JWT."""
     response = requests.post(
         f"{AUTH_API_URL}/login",
-        json={"email": email.strip(), "password": password},
+        json={
+            "email": email.strip(), "password": password
+        },
         timeout=20,
     )
     response.raise_for_status()
     payload = response.json()
 
-    token = payload.get("access_token")
-    if not token:
+    access_token = payload.get("access_token")
+    refresh_token = payload.get("refresh_token")
+
+    if not access_token:
         raise ValueError("Login response did not contain an access_token.")
 
-    st.session_state.access_token = token
+    if not refresh_token:
+        raise ValueError("Login response did not contain an refresh_token.")
+
+    clear_user_data()
+    st.session_state.access_token = access_token
+    st.session_state.refresh_token = refresh_token
+
     st.session_state.authenticated = True
     st.session_state.user = payload.get("user") or {"email": email.strip()}
+
     st.session_state.auth_error = None
     st.session_state.auth_success = None
 
@@ -781,6 +962,7 @@ def show_authentication_page():
     )
 
     _, auth_col, _ = st.columns([1, 1.25, 1])
+
     with auth_col:
         st.markdown("### Welcome")
 
@@ -791,17 +973,32 @@ def show_authentication_page():
             key="auth_mode_selector",
             label_visibility="collapsed",
         )
+
         st.session_state.auth_mode = selected_mode
 
         if st.session_state.auth_error:
             st.error(st.session_state.auth_error)
+
         if st.session_state.auth_success:
             st.success(st.session_state.auth_success)
 
+        # ==================================================
+        # LOGIN
+        # ==================================================
+
         if selected_mode == "Login":
+
             with st.form("login_form"):
-                email = st.text_input("Email", placeholder="you@example.com")
-                password = st.text_input("Password", type="password")
+                email = st.text_input(
+                    "Email",
+                    placeholder="you@example.com",
+                )
+
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                )
+
                 submitted = st.form_submit_button(
                     "Login",
                     type="primary",
@@ -809,6 +1006,7 @@ def show_authentication_page():
                 )
 
             if submitted:
+
                 if not email.strip() or not password:
                     st.session_state.auth_error = (
                         "Please enter your email and password."
@@ -819,38 +1017,46 @@ def show_authentication_page():
                     login_user(email, password)
                     st.rerun()
 
-                except requests.exceptions.HTTPError as exc:
-                    detail = ""
-                    if exc.response is not None:
-                        try:
-                            detail = exc.response.json().get("detail", "")
-                        except ValueError:
-                            detail = exc.response.text
-
-                    st.session_state.auth_error = (
-                        detail or "Invalid email or password."
-                    )
-                    st.rerun()
-
                 except requests.exceptions.RequestException as exc:
-                    st.session_state.auth_error = (
-                        f"Could not connect to the backend: {exc}"
+                    st.session_state.auth_error = show_user_friendly_error(
+                        exc,
+                        action="log you in",
                     )
                     st.rerun()
 
-                except (ValueError, TypeError) as exc:
-                    st.session_state.auth_error = str(exc)
+                except (ValueError, TypeError):
+                    st.session_state.auth_error = (
+                        "We couldn't log you in. Please try again."
+                    )
                     st.rerun()
+
+        # ==================================================
+        # SIGN UP
+        # ==================================================
 
         else:
+
             with st.form("signup_form"):
-                name = st.text_input("Full name", placeholder="Your name")
-                email = st.text_input("Email", placeholder="you@example.com")
-                password = st.text_input("Password", type="password")
+                name = st.text_input(
+                    "Full name",
+                    placeholder="Your name",
+                )
+
+                email = st.text_input(
+                    "Email",
+                    placeholder="you@example.com",
+                )
+
+                password = st.text_input(
+                    "Password",
+                    type="password",
+                )
+
                 confirm_password = st.text_input(
                     "Confirm password",
                     type="password",
                 )
+
                 submitted = st.form_submit_button(
                     "Create account",
                     type="primary",
@@ -858,6 +1064,7 @@ def show_authentication_page():
                 )
 
             if submitted:
+
                 if not name.strip() or not email.strip() or not password:
                     st.session_state.auth_error = (
                         "Please complete all fields."
@@ -865,7 +1072,9 @@ def show_authentication_page():
                     st.rerun()
 
                 if password != confirm_password:
-                    st.session_state.auth_error = "Passwords do not match."
+                    st.session_state.auth_error = (
+                        "Passwords do not match. Please try again."
+                    )
                     st.rerun()
 
                 try:
@@ -878,33 +1087,24 @@ def show_authentication_page():
                         },
                         timeout=20,
                     )
+
                     signup_response.raise_for_status()
 
                     # Signup creates the account; login obtains its JWT.
                     login_user(email, password)
                     st.rerun()
 
-                except requests.exceptions.HTTPError as exc:
-                    detail = ""
-                    if exc.response is not None:
-                        try:
-                            detail = exc.response.json().get("detail", "")
-                        except ValueError:
-                            detail = exc.response.text
-
-                    st.session_state.auth_error = (
-                        detail or "Could not create the account."
-                    )
-                    st.rerun()
-
                 except requests.exceptions.RequestException as exc:
-                    st.session_state.auth_error = (
-                        f"Could not connect to the backend: {exc}"
+                    st.session_state.auth_error = show_user_friendly_error(
+                        exc,
+                        action="create your account",
                     )
                     st.rerun()
 
-                except (ValueError, TypeError) as exc:
-                    st.session_state.auth_error = str(exc)
+                except (ValueError, TypeError):
+                    st.session_state.auth_error = (
+                        "We couldn't create your account. Please try again."
+                    )
                     st.rerun()
 
     st.stop()
@@ -933,9 +1133,9 @@ def load_user_blogs(force_refresh=False):
         return st.session_state.my_blogs
 
     try:
-        response = requests.get(
+        response = api_request(
+            "GET",
             f"{API_URL}/my-blogs",
-            headers=api_headers(),
             timeout=30,
         )
 
@@ -946,17 +1146,22 @@ def load_user_blogs(force_refresh=False):
         return st.session_state.my_blogs
 
     except requests.RequestException as exc:
-        st.error(f"Unable to load your blogs: {exc}")
-        return []
-
+        st.error(
+            show_user_friendly_error(
+                exc,
+                action="load your blogs",
+            )
+        )
+        return None
+    
 
 def get_user_blog(blog_id):
     """Fetch one blog's complete Markdown content."""
 
     try:
-        response = requests.get(
+        response = api_request(
+            "GET",
             f"{API_URL}/my-blogs/{blog_id}",
-            headers=api_headers(),
             timeout=30,
         )
 
@@ -965,9 +1170,14 @@ def get_user_blog(blog_id):
         return response.json()
 
     except requests.RequestException as exc:
-        st.error(f"Unable to open blog: {exc}")
+        st.error(
+            show_user_friendly_error(
+                exc,
+                action="open this blog",
+            )
+        )
         return None
-
+    
 
 # ==================================================
 # BLOG PREVIEW MODAL
@@ -1033,8 +1243,10 @@ def render_my_blogs():
             ):
                 st.session_state.my_blogs = None
                 st.rerun()
-
         blogs = load_user_blogs()
+
+        if blogs is None:
+            return
 
         if not blogs:
             st.info("You haven't generated any blogs yet.")
@@ -1055,44 +1267,113 @@ def render_my_blogs():
                     show_blog_dialog(blog_details)
 
 
+
+def cancel_blog_generation(thread_id: str):
+    """Request cancellation of a blog generation job."""
+
+    try:
+        response = api_request(
+            "POST",
+            f"{API_URL}/cancel/{thread_id}",
+            timeout=20,
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        if (
+            not isinstance(data, dict)
+            or data.get("thread_id") != thread_id
+            or data.get("status")
+            not in {
+                "cancellation_requested",
+                "cancelled",
+                "completed",
+                "failed",
+            }
+        ):
+            raise ValueError("Invalid cancellation response from server.")
+
+        st.session_state.error = None
+        return data["status"]
+
+    except requests.exceptions.HTTPError as exc:
+        st.session_state.error = get_backend_error_message(
+            exc.response,
+            "We couldn't stop blog generation. Please try again.",
+        )
+        return None
+
+    except requests.exceptions.RequestException as exc:
+        st.session_state.error = show_user_friendly_error(
+            exc,
+            action="stop blog generation",
+        )
+        return None
+
+    except (ValueError, KeyError, TypeError):
+        st.session_state.error = (
+            "The server returned an invalid response while stopping "
+            "blog generation."
+        )
+        return None
+
+
+def get_backend_error_message(response, fallback):
+    """Prefer a useful API error detail, with a safe fallback."""
+    if response is not None:
+        try:
+            detail = response.json().get("detail")
+        except (ValueError, AttributeError):
+            detail = None
+
+        if isinstance(detail, str) and detail.strip():
+            return detail.strip()
+
+    return fallback
+
+
+
 # ==================================================
 # WORKFLOW STAGES
 # ==================================================
 
 STAGES = [
-    "Router",
-    "Research",
-    "Blog structure",
+    "Understanding your blog topic",
+    "Researching relevant information",
+    "Creating your blog outline",
     "Writing blog sections",
-    "Preparing draft",
-    "Reviewing blog quality",
-    "Improving blog",
-    "Blog generation completed",
+    "Putting together your blog draft",
+    "Checking blog quality",
+    "Refining and improving your blog",
+    "Your blog is ready!",
 ]
 
 STAGE_ALIASES = {
-    "router": "Router",
-    "research": "Research",
-    "submit_evidence": "Research",
+    "router": "Understanding your blog topic",
 
-    "blog structure": "Blog structure",
-    "planner": "Blog structure",
+    "research": "Researching relevant information",
+    "submit_evidence": "Researching relevant information",
+
+    "blog structure": "Creating your blog outline",
+    "planner": "Creating your blog outline",
 
     "writing blog sections": "Writing blog sections",
     "worker": "Writing blog sections",
 
-    "preparing draft": "Preparing draft",
-    "draft": "Preparing draft",
-    "draft preparation": "Preparing draft",
+    "preparing draft": "Putting together your blog draft",
+    "draft": "Putting together your blog draft",
+    "draft preparation": "Putting together your blog draft",
 
-    "reviewing blog quality": "Reviewing blog quality",
-    "critique": "Reviewing blog quality",
+    "reviewing blog quality": "Checking blog quality",
+    "critique": "Checking blog quality",
 
-    "improving blog": "Improving blog",
-    "revision": "Improving blog",
+    "improving blog": "Refining and improving your blog",
+    "revision": "Refining and improving your blog",
 
-    "reducer": "Blog generation completed",
-    "blog generation completed": "Blog generation completed",
+    "reducer": "Your blog is ready!",
+    "blog generation completed": "Your blog is ready!",
 }
 
 
@@ -1122,7 +1403,10 @@ with header_blogs_col:
 
             blogs = load_user_blogs()
 
-            if not blogs:
+            if blogs is None:
+                pass
+
+            elif not blogs:
                 st.info("No blogs available yet.")
             else:
                 for blog in blogs:
@@ -1139,6 +1423,20 @@ with header_blogs_col:
 with header_logout_col:
     with st.container(key="logout_header"):
         if st.button("Logout", key="logout_button"):
+
+            thread_id = st.session_state.get("thread_id")
+            job_status = st.session_state.get("job_status")
+
+            if (
+                thread_id
+                and job_status in {
+                    "queued",
+                    "running",
+                    "waiting_for_review",
+                }
+            ):
+                cancel_blog_generation(thread_id)
+
             clear_authentication()
             st.rerun()
 
@@ -1165,13 +1463,17 @@ st.markdown(
 
 st.markdown("### Enter a topic to start generating your blog.")
 
+if st.session_state.pop("clear_topic_on_next_run", False):
+    st.session_state.blog_topic = ""
+
 topic = st.text_input(
     "Blog Topic",
     placeholder=(
         "e.g. Artificial Intelligence, "
         "Generative AI, Machine Learning..."
     ),
-    label_visibility="collapsed"
+    label_visibility="collapsed",
+    key="blog_topic",
 )
 
 generate_button = st.button(
@@ -1188,7 +1490,7 @@ def scroll_to_progress():
 
     if st.session_state.get("scroll_to_progress", False):
 
-        st.components.v1.html(
+        st.iframe(
             """
             <script>
                 window.parent.scrollTo({
@@ -1207,23 +1509,37 @@ def scroll_to_progress():
 # PLACEHOLDERS
 # ==================================================
 
-# Initialize and reserve the placeholder during the full app run.
+# ==================================================
+# PLACEHOLDERS
+# ==================================================
+
+# Initialize and reserve placeholders during the full app run.
 starting_placeholder = st.empty()
 starting_placeholder.empty()
 
 # Generation dashboard
 progress_placeholder = st.empty()
-sections_placeholder = st.empty()
+progress_placeholder.empty()
 
-status_placeholder = st.empty()
+sections_placeholder = st.empty()
+sections_placeholder.empty()
 
 # Human review
 review_placeholder = st.empty()
+review_placeholder.empty()
 
 draft_placeholder = st.empty()
+draft_placeholder.empty()
+
 critique_placeholder = st.empty()
+critique_placeholder.empty()
 
 blog_placeholder = st.empty()
+blog_placeholder.empty()
+
+status_placeholder = st.empty()
+status_placeholder.empty()
+
 
 scroll_to_progress()
 
@@ -1296,6 +1612,7 @@ def process_job_event(event):
             "type": "stage",
             "stage": stage,
             "message": message,
+            "data": event_data,
         }
 
         normalized_message = str(message).lower().strip()
@@ -1422,6 +1739,7 @@ def process_job_event(event):
         st.session_state.draft_preparing = False
         st.session_state.critique_started = False
         st.session_state.current_stage = "Completed"
+        st.session_state.generation_notice = None
 
         if (
             "Blog generation completed"
@@ -1442,20 +1760,17 @@ def process_job_event(event):
 
     elif event_type == "error":
 
-        message = event_data.get(
-            "message",
-            "Workflow failed."
+        message = event_data.get("message")
+        st.session_state.error = (
+            message.strip()
+            if isinstance(message, str) and message.strip()
+            else (
+                "Something went wrong while generating your blog. "
+                "Please try again. If the problem continues, contact support."
+            )
         )
-
-        st.session_state.error = message
+        st.session_state.job_status = "failed"
         st.session_state.generation_started = False
-
-        if not st.session_state.get("processing_job_events", False):
-            starting_placeholder.empty()
-
-        if st.session_state.review_plan is not None:
-            st.session_state.review_submitted = False
-            st.session_state.workflow_waiting_for_review = True
 
 
 # ==================================================
@@ -1480,7 +1795,19 @@ def normalize_stage(message):
             message = message[:-len(suffix)].strip()
             break
 
-    return STAGE_ALIASES.get(message.lower())
+    normalized_stage = STAGE_ALIASES.get(message.lower())
+
+    if normalized_stage:
+        return normalized_stage
+
+    return next(
+        (
+            stage
+            for stage in STAGES
+            if stage.lower() == message.lower()
+        ),
+        None,
+    )
 
 
 # ==================================================
@@ -1498,14 +1825,6 @@ def handle_stage_started(message):
         return
 
     st.session_state.current_stage = stage
-
-    if not st.session_state.get("processing_job_events", False):
-        if stage == "Router":
-            starting_placeholder.info(
-                "Starting blog generation..."
-            )
-        else:
-            starting_placeholder.empty()
 
     show_stages()
 
@@ -1525,30 +1844,31 @@ def handle_stage_completed(message, event=None):
 
         st.session_state.completed_stages.append(stage)
 
-    if stage == "Router":
-        if not st.session_state.get("processing_job_events", False):
-            starting_placeholder.empty()
+    # Capture router response
+    if event:
 
-        # Capture router response
-        if event:
+        data = event.get("data", {})
 
-            data = event.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
 
-            if not isinstance(data, dict):
-                data = {}
+        needs_research = event.get(
+            "needs_research",
+            data.get("needs_research")
+        )
 
-            needs_research = event.get(
-                "needs_research",
-                data.get("needs_research")
-            )
+        if needs_research is not None:
 
-            if needs_research is not None:
+            st.session_state.router_needs_research = needs_research
 
-                st.session_state.router_needs_research = (
-                    needs_research
+            if stage == STAGE_ALIASES["router"]:
+                st.session_state.current_stage = (
+                    STAGE_ALIASES["research"]
+                    if needs_research
+                    else STAGE_ALIASES["planner"]
                 )
 
-    if stage == "Research":
+    if stage == STAGE_ALIASES["research"]:
 
         # Capture researched page URLs
         if event:
@@ -1586,12 +1906,11 @@ def handle_stage_completed(message, event=None):
 # ==================================================
 # BLOG STATUS
 # ==================================================
-
 def get_blog_status(thread_id):
     try:
-        response = requests.get(
+        response = api_request(
+            "GET",
             f"{API_URL}/status/{thread_id}",
-            headers=api_headers(),
             timeout=15,
         )
 
@@ -1599,16 +1918,19 @@ def get_blog_status(thread_id):
         return response.json()
 
     except requests.RequestException as exc:
-        st.error(f"Unable to fetch blog status: {exc}")
+        st.session_state.error = show_user_friendly_error(
+            exc,
+            action="check your blog generation progress",
+        )
         return None
-    
+
 
 def get_blog_events(thread_id, after_id=0):
     try:
-        response = requests.get(
+        response = api_request(
+            "GET",
             f"{API_URL}/events/{thread_id}",
             params={"after_id": after_id},
-            headers=api_headers(),
             timeout=15,
         )
 
@@ -1616,14 +1938,18 @@ def get_blog_events(thread_id, after_id=0):
         return response.json().get("events", [])
 
     except requests.RequestException as exc:
-        st.error(f"Unable to fetch blog events: {exc}")
+        st.session_state.error = show_user_friendly_error(
+            exc,
+            action="retrieve your blog generation updates",
+        )
         return []
-
-
 
 
 @st.fragment(run_every="2s")
 def monitor_generation():
+
+    # This placeholder belongs to the fragment.
+    status_placeholder = st.empty()
 
     thread_id = st.session_state.get("thread_id")
 
@@ -1633,7 +1959,11 @@ def monitor_generation():
     # Fetch latest job status.
     status_data = get_blog_status(thread_id)
 
-    if not status_data:
+    if status_data is None:
+
+        if st.session_state.get("error"):
+            status_placeholder.error(st.session_state.error)
+
         return
 
     job_status = status_data.get("status")
@@ -1644,8 +1974,20 @@ def monitor_generation():
     if current_stage == "Starting":
         current_stage = "Router"
 
+    current_stage = normalize_stage(current_stage) if current_stage else None
+
     if current_stage in st.session_state.completed_stages:
-        current_stage = None
+        if (
+            current_stage == STAGE_ALIASES["router"]
+            and st.session_state.router_needs_research is not None
+        ):
+            current_stage = (
+                STAGE_ALIASES["research"]
+                if st.session_state.router_needs_research
+                else STAGE_ALIASES["planner"]
+            )
+        else:
+            current_stage = None
 
     st.session_state.current_stage = current_stage
 
@@ -1655,36 +1997,111 @@ def monitor_generation():
         after_id=st.session_state.last_event_id,
     )
 
+    if st.session_state.get("error"):
+        status_placeholder.error(st.session_state.error)
+        if (
+            st.session_state.get("new_blog_pending")
+            and job_status in {"completed", "failed", "cancelled"}
+        ):
+            start_new_blog()
+            st.rerun()
+        if job_status == "failed":
+            st.session_state.generation_started = False
+            st.rerun()
+        return
+
     st.session_state.processing_job_events = True
+
     try:
+
         for event in events:
+
             process_job_event(event)
 
             st.session_state.last_event_id = max(
                 st.session_state.last_event_id,
                 event["id"],
             )
+
     finally:
         st.session_state.processing_job_events = False
+
+    # Check errors generated while processing events.
+    if st.session_state.get("job_status") == "failed":
+        job_status = "failed"
+
+    if (
+        st.session_state.get("new_blog_pending")
+        and job_status in {"completed", "failed", "cancelled"}
+    ):
+        start_new_blog()
+        st.rerun()
+
+    if (
+        st.session_state.get("error")
+        and job_status != "failed"
+    ):
+        status_placeholder.error(st.session_state.error)
+        return
 
     # Handle human-review interrupt.
     if job_status == "waiting_for_review":
 
-        st.session_state.workflow_waiting_for_review = True
+        # Only show review if the workflow is still waiting.
+        if not st.session_state.get("review_submitted", False):
+            st.session_state.workflow_waiting_for_review = True
 
     # Handle completion.
     elif job_status == "completed":
 
         st.session_state.generation_started = False
         st.session_state.current_stage = "Completed"
+        st.session_state.workflow_waiting_for_review = False
 
     # Handle failure.
     elif job_status == "failed":
 
         st.session_state.generation_started = False
-        st.session_state.error = status_data.get("error")
 
-    # Refresh the full page when new events arrive.
+        backend_error = status_data.get("error")
+        if isinstance(backend_error, str) and backend_error.strip():
+            st.session_state.error = backend_error.strip()
+        elif not st.session_state.get("error"):
+            st.session_state.error = (
+                "We couldn't complete your blog generation. "
+                "Please try again. If the problem continues, contact support."
+            )
+
+        status_placeholder.error(st.session_state.error)
+        st.rerun()
+        return
+
+    elif job_status == "cancelled":
+
+        st.session_state.generation_started = False
+        st.session_state.current_stage = None
+        st.session_state.workflow_waiting_for_review = False
+        st.session_state.generation_notice = "Blog generation was cancelled."
+
+        st.session_state.review_plan = None
+        st.session_state.review_submitted = False
+        st.session_state.edit_mode = False
+
+        st.session_state.draft_preparing = False
+        st.session_state.critique_started = False
+
+        status_placeholder.info(st.session_state.generation_notice)
+        st.rerun()
+        return
+
+    elif job_status == "cancellation_requested":
+        st.session_state.generation_notice = (
+            "Stop requested. Waiting for the backend to stop "
+            "the current workflow step."
+        )
+
+
+    # Refresh the full app when new events arrive.
     if events:
         st.rerun()
 
@@ -2283,11 +2700,12 @@ def consume_stream(response):
             event_type = event.get("event_type")
             event_data = event.get("event_data") or {}
         except json.JSONDecodeError:
-            st.warning(
-                "Received an invalid event from the backend. "
-                f"Response: {raw_data[:500]}"
+            st.session_state.error = (
+                "We received an unexpected response while generating your blog. "
+                "Please try again."
             )
-            return False
+            status_placeholder.error(st.session_state.error)
+            return True
 
         if not isinstance(event, dict):
             st.warning("The backend event must be a JSON object.")
@@ -2414,6 +2832,7 @@ def consume_stream(response):
             st.session_state.draft_preparing = False
             st.session_state.critique_started = False
             st.session_state.current_stage = None
+            st.session_state.generation_notice = None
 
             if (
                 "Blog generation completed"
@@ -2431,10 +2850,15 @@ def consume_stream(response):
         # --------------------------------------
 
         elif event_type == "error":
-            st.session_state.error = message or "Workflow failed."
-            starting_placeholder.empty()
+            st.session_state.error = (
+                "Something went wrong while generating your blog. "
+                "Please try again. If the problem continues, contact support."
+            )
 
-            # Allow the user to retry if the review is still pending.
+            st.session_state.generation_started = False
+            starting_placeholder.empty()
+            status_placeholder.error(st.session_state.error)
+
             if st.session_state.review_plan is not None:
                 st.session_state.review_submitted = False
                 st.session_state.workflow_waiting_for_review = True
@@ -2483,12 +2907,9 @@ def consume_stream(response):
             process_event("\\n".join(data_lines))
 
         if not received_event:
-            content_type = response.headers.get("content-type", "")
             st.session_state.error = (
-                "The review/generation endpoint returned no readable "
-                f"workflow events (Content-Type: {content_type or 'unknown'}). "
-                "Check that the FastAPI endpoint streams SSE events using "
-                "`data: <json>\\n\\n`."
+                "We couldn't receive a response from the server. "
+                "Please try again in a few moments."
             )
 
             if st.session_state.review_plan is not None:
@@ -2503,11 +2924,12 @@ def consume_stream(response):
 # API: GENERATE BLOG
 # ==================================================
 def generate_blog(topic):
+
     try:
-        response = requests.post(
+        response = api_request(
+            "POST",
             f"{API_URL}/generate",
             json={"topic": topic},
-            headers=api_headers(),
             timeout=30,
         )
 
@@ -2515,20 +2937,39 @@ def generate_blog(topic):
 
         data = response.json()
 
+        if not isinstance(data, dict):
+            raise ValueError("Invalid response from blog generation API.")
+
         thread_id = data.get("thread_id")
 
         if not thread_id:
-            raise ValueError("Server did not return a thread_id.")
+            raise ValueError("Missing thread ID")
 
         st.session_state.thread_id = thread_id
         st.session_state.job_status = data.get("status", "queued")
         st.session_state.last_event_id = 0
+        st.session_state.error = None
+        st.session_state.generation_notice = None
 
+    except requests.exceptions.HTTPError as exc:
+        st.session_state.job_status = "failed"
+        st.session_state.error = get_backend_error_message(
+            exc.response,
+            "We couldn't start generating your blog. Please try again.",
+        )
     except requests.exceptions.RequestException as exc:
-        st.session_state.error = f"API request failed: {exc}"
+        st.session_state.job_status = "failed"
+        st.session_state.error = show_user_friendly_error(
+            exc,
+            action="start generating your blog",
+        )
 
-    except (ValueError, KeyError, TypeError) as exc:
-        st.session_state.error = f"Invalid server response: {exc}"
+    except (ValueError, KeyError, TypeError):
+        st.session_state.job_status = "failed"
+        st.session_state.error = (
+            "We couldn't start generating your blog. "
+            "Please try again."
+        )
 
 
 # ==================================================
@@ -2540,7 +2981,8 @@ def submit_review(decision, edited_plan=None):
 
     if not st.session_state.thread_id:
         st.session_state.error = (
-            "Cannot submit review: thread ID is missing."
+            "We couldn't submit your review. "
+            "Please refresh the page and try again."
         )
         st.session_state.review_submitted = False
         return
@@ -2566,19 +3008,17 @@ def submit_review(decision, edited_plan=None):
 
         data = response.json()
 
-        # Confirm that the backend accepted the review.
-        if data.get("thread_id") != st.session_state.thread_id:
-            raise ValueError("Thread ID mismatch in server response.")
+        if (
+            not isinstance(data, dict)
+            or data.get("thread_id") != st.session_state.thread_id
+        ):
+            raise ValueError("Invalid review response")
 
         st.session_state.job_status = data.get("status", "running")
-
         st.session_state.error = None
         st.session_state.review_submitted = True
+        st.session_state.workflow_waiting_for_review = False
 
-        # Keep the plan visible until the backend reports progress.
-        st.session_state.workflow_waiting_for_review = True
-
-        # Reset previous generation content.
         st.session_state.draft_blog = None
         st.session_state.generated_blog = None
         st.session_state.sections_prepared = False
@@ -2588,24 +3028,97 @@ def submit_review(decision, edited_plan=None):
         st.session_state.critique_score = None
         st.session_state.critique_completed = False
 
+        st.rerun()
         show_stages()
 
+
+    # REPLACE YOUR EXISTING EXCEPT BLOCKS WITH THESE
+
+    except requests.exceptions.HTTPError as exc:
+
+        response = exc.response
+
+        logging.error(
+            "Review submission failed | Status: %s | Response: %s",
+            response.status_code if response else "Unknown",
+            response.text if response else str(exc),
+        )
+
+        try:
+            error_data = response.json()
+            detail = error_data.get("detail", "")
+        except (ValueError, AttributeError):
+            detail = ""
+
+        st.session_state.error = (
+            detail
+            if detail
+            else "We couldn't submit your review. Please try again."
+        )
+
+        st.session_state.review_submitted = False
+
     except requests.exceptions.RequestException as exc:
-        st.session_state.error = f"Review request failed: {exc}"
+
+        logging.exception("Review request failed: %s", exc)
+
+        st.session_state.error = show_user_friendly_error(
+            exc,
+            action="submit your review",
+        )
 
         st.session_state.review_submitted = False
 
-    except (ValueError, KeyError, TypeError) as exc:
-        st.session_state.error = f"Invalid server response: {exc}"
+    except (ValueError, KeyError, TypeError):
+
+        logging.exception("Invalid review response")
+
+        st.session_state.error = (
+            "We couldn't process your review. Please try again."
+        )
 
         st.session_state.review_submitted = False
+
+
+def cancel_active_generation():
+    """Cancel the current blog generation if it is still active."""
+
+    thread_id = st.session_state.get("thread_id")
+    job_status = st.session_state.get("job_status")
+
+    terminal_statuses = {"completed", "failed", "cancelled"}
+    active_statuses = {
+        "queued",
+        "running",
+        "waiting_for_review",
+        "cancellation_requested",
+    }
+
+    if job_status in terminal_statuses:
+        return job_status
+
+    if not thread_id:
+        st.session_state.error = (
+            "There is no active generation job to stop. "
+            "Refresh the page and try again."
+        )
+        return None
+
+    if job_status in active_statuses:
+        return cancel_blog_generation(thread_id)
+
+    st.session_state.error = (
+        "The generation status is unknown, so it could not be stopped. "
+        "Refresh the page and try again."
+    )
+    return None
 
 
 # ==================================================
 # RESET WORKFLOW
 # ==================================================
 
-def reset_generation():
+def reset_generation(started=True):
 
     st.session_state.thread_id = None
 
@@ -2618,7 +3131,7 @@ def reset_generation():
 
     st.session_state.completed_stages = []
 
-    st.session_state.current_stage = "Router"
+    st.session_state.current_stage = STAGE_ALIASES["router"]
 
     st.session_state.draft_blog = None
     st.session_state.generated_blog = None
@@ -2632,7 +3145,9 @@ def reset_generation():
 
     st.session_state.error = None
 
-    st.session_state.generation_started = True
+    st.session_state.generation_notice = None
+    st.session_state.new_blog_pending = False
+    st.session_state.generation_started = started
 
     st.session_state.workflow_waiting_for_review = False
     st.session_state.router_needs_research = None
@@ -2640,6 +3155,13 @@ def reset_generation():
 
     st.session_state.section_tasks = []
     st.session_state.section_progress = {}
+
+
+def start_new_blog():
+    reset_generation(started=False)
+    st.session_state.scroll_to_progress = False
+    st.session_state.clear_topic_on_next_run = True
+
 
 # ==================================================
 # GENERATE BUTTON ACTION
@@ -2656,23 +3178,127 @@ if generate_button:
     )
 
     with st.spinner("Connecting to the workflow..."):
-
         generate_blog(topic)
 
     st.rerun()
 
-# Render persisted progress after full-app reruns triggered by the monitor fragment.
+
+# Keep the progress dashboard visible after full-app reruns while the
+# background job is being polled.
 if (
     st.session_state.generation_started
     or st.session_state.completed_stages
 ):
     show_stages()
 
+
+# ==================================================
+# GENERATION CONTROLS
+# ==================================================
+
+# Render persisted progress after full-app reruns triggered by the monitor fragment.
+# Generation controls
+current_status = st.session_state.get("job_status")
+terminal_statuses = {"completed", "failed", "cancelled"}
+active_statuses = {
+    "queued",
+    "running",
+    "waiting_for_review",
+    "cancellation_requested",
+}
+
+if (
+    st.session_state.get("generation_started", False)
+    or current_status in terminal_statuses
+):
+
+    if current_status in active_statuses and st.session_state.new_blog_pending:
+        st.info(
+            "Stopping the current generation before starting a new blog..."
+        )
+
+    elif current_status in active_statuses:
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            if st.button(
+                "⏹ Stop Generation",
+                key="stop_generation",
+                use_container_width=True,
+                disabled=current_status == "cancellation_requested",
+            ):
+                cancellation_status = cancel_active_generation()
+                if cancellation_status == "cancellation_requested":
+                    st.session_state.job_status = cancellation_status
+                    st.session_state.generation_notice = (
+                        "Stop requested. Waiting for the backend to stop "
+                        "the current workflow step."
+                    )
+                    st.session_state.error = None
+                    st.rerun()
+                elif cancellation_status == "cancelled":
+                    st.session_state.job_status = "cancelled"
+                    st.session_state.generation_started = False
+                    st.session_state.generation_notice = (
+                        "Blog generation was cancelled."
+                    )
+                    st.session_state.error = None
+                    st.rerun()
+                elif cancellation_status in {"completed", "failed"}:
+                    st.session_state.generation_notice = (
+                        "The job finished before the stop request took "
+                        "effect. Checking its final result..."
+                    )
+                    st.session_state.job_status = "running"
+                    st.rerun()
+                else:
+                    st.warning(
+                        st.session_state.get("error")
+                        or "Unable to stop generation. Please try again."
+                    )
+
+        with col2:
+            if st.button(
+                "＋ New Blog",
+                key="new_blog",
+                use_container_width=True,
+            ):
+
+                cancellation_status = cancel_active_generation()
+                if cancellation_status in {"completed", "failed", "cancelled"}:
+                    start_new_blog()
+                    st.rerun()
+                elif cancellation_status == "cancellation_requested":
+                    st.session_state.job_status = cancellation_status
+                    st.session_state.new_blog_pending = True
+                    st.session_state.generation_notice = (
+                        "A new blog will be ready when the current job "
+                        "has stopped."
+                    )
+                    st.session_state.error = None
+                    st.rerun()
+                else:
+                    st.warning(
+                        st.session_state.get("error")
+                        or "We couldn't stop the previous generation. "
+                        "Please try again."
+                    )
+
+    elif current_status in terminal_statuses:
+        if st.button(
+            "＋ New Blog",
+            key="new_blog",
+            type="primary",
+        ):
+            start_new_blog()
+            st.rerun()
+
 # AUTOMATIC BACKGROUND JOB MONITORING
 if (
     st.session_state.get("thread_id")
     and st.session_state.get("job_status")
-    not in ("completed", "failed")
+    not in ("completed", "failed", "cancelled")
 ):
     monitor_generation()
 
@@ -2688,10 +3314,11 @@ if st.session_state.review_plan:
 
         st.subheader("👤 Human Review")
 
-        st.info(
-            "Your blog plan is ready. "
-            "Review it before the writing process begins."
-        )
+        if not st.session_state.review_submitted:
+            st.info(
+                "Your blog plan is ready. "
+                "Review it before the writing process begins."
+            )
 
         plan = st.session_state.review_plan
 
@@ -2862,19 +3489,37 @@ if st.session_state.critique_completed:
 # CURRENT STATUS
 # ==================================================
 
-if st.session_state.generation_started:
+if (
+    st.session_state.generation_started
+    or st.session_state.get("job_status")
+    in {"completed", "failed", "cancelled"}
+):
 
     with status_placeholder.container():
 
         if st.session_state.error:
 
-            st.error("Generation failed.")
+            st.error(st.session_state.error)
+
+        elif st.session_state.get("job_status") == "cancelled":
+
+            st.warning(
+                st.session_state.generation_notice
+                or "Blog generation was cancelled."
+            )
 
         elif st.session_state.generated_blog:
 
             st.success("Blog generated successfully!")
 
-        elif st.session_state.review_plan:
+        elif st.session_state.generation_notice:
+
+            st.info(st.session_state.generation_notice)
+
+        elif (
+            st.session_state.review_plan
+            and not st.session_state.review_submitted
+        ):
 
             st.warning("Waiting for human review.")
 
@@ -2910,9 +3555,12 @@ if st.session_state.generation_started:
 # ERROR DISPLAY
 # ==================================================
 
-if st.session_state.error:
-
-    st.error(st.session_state.error)
+if (
+    st.session_state.error
+    and st.session_state.get("job_status") != "failed"
+):
+    show_temporary_error(st.session_state.error, duration=3)
+    st.session_state.error = None
 
 
 # ==================================================
@@ -2982,10 +3630,10 @@ CHAT_CONVERSATIONS_URL = f"{CHAT_API_URL}/conversations"
 def get_or_create_chat_conversation(file_id: str):
     """Get or create a conversation for a Markdown file."""
 
-    response = requests.post(
+    response = api_request(
+        "POST",
         CHAT_CONVERSATIONS_URL,
         json={"file_id": file_id},
-        headers=api_headers(),
         timeout=20,
     )
 
@@ -2998,18 +3646,15 @@ def load_chat_history(file_id: str):
     """Load the persistent conversation history for a Markdown file."""
 
     try:
-        # Get or create conversation
         conversation = get_or_create_chat_conversation(file_id)
 
         conversation_id = conversation["conversation_id"]
 
-        # Save conversation ID against the document ID
         st.session_state.chat_conversations[file_id] = conversation_id
 
-        # Fetch conversation history
-        response = requests.get(
+        response = api_request(
+            "GET",
             f"{CHAT_CONVERSATIONS_URL}/{conversation_id}/history",
-            headers=api_headers(),
             timeout=20,
         )
 
@@ -3020,13 +3665,11 @@ def load_chat_history(file_id: str):
 
         for job in payload.get("messages", []):
 
-            # Display the user's question
             messages.append({
                 "role": "user",
                 "content": job["question"],
             })
 
-            # Display the generated answer
             if job.get("answer"):
                 messages.append({
                     "role": "assistant",
@@ -3045,7 +3688,6 @@ def load_chat_history(file_id: str):
                     "status": job["status"],
                 })
 
-                # Restore this job into the pending-job tracker
                 st.session_state.pending_chat_jobs.setdefault(
                     job_id,
                     {
@@ -3058,25 +3700,27 @@ def load_chat_history(file_id: str):
                 messages.append({
                     "role": "assistant",
                     "content": (
-                        f"Sorry, answer generation failed: "
-                        f"{job.get('error') or 'Unknown error'}"
+                        "Sorry, we couldn't generate an answer "
+                        "for this question. Please try asking again."
                     ),
                 })
 
-        # Save history for this document
         st.session_state.chat_messages_by_file[file_id] = messages
+        st.session_state.chat_error = None
 
         return messages
 
     except requests.exceptions.RequestException as exc:
-        st.session_state.chat_error = (
-            f"Could not load conversation history: {exc}"
+        st.session_state.chat_error = show_user_friendly_error(
+            exc,
+            action="load your chat history",
         )
         return None
 
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError):
         st.session_state.chat_error = (
-            f"Invalid conversation response: {exc}"
+            "We couldn't load this conversation. "
+            "Please refresh and try again."
         )
         return None
 
@@ -3084,6 +3728,7 @@ def load_chat_history(file_id: str):
 
 def load_chat_documents(force_refresh=False):
     """Load saved Markdown files for the chatbot's document selector."""
+
     if (
         st.session_state.chat_documents_loaded
         and not force_refresh
@@ -3091,30 +3736,32 @@ def load_chat_documents(force_refresh=False):
         return
 
     try:
-        response = requests.get(
+        response = api_request(
+            "GET",
             CHAT_DOCUMENTS_URL,
-            headers=api_headers(),
             timeout=20,
         )
+
         response.raise_for_status()
         payload = response.json()
 
         if isinstance(payload, list):
             documents = payload
-        else:
+        elif isinstance(payload, dict):
             documents = payload.get("documents", [])
-        if not isinstance(documents, list):
-            raise ValueError(
-                "The documents API must return a 'documents' list."
-            )
+        else:
+            raise ValueError("Invalid document response")
 
-        # Keep only documents with an ID and a display title.
+        if not isinstance(documents, list):
+            raise ValueError("Invalid document list")
+
         st.session_state.chat_documents = [
             document
             for document in documents
             if isinstance(document, dict)
             and document.get("id") is not None
         ]
+
         st.session_state.chat_documents_loaded = True
         st.session_state.chat_error = None
 
@@ -3124,20 +3771,25 @@ def load_chat_documents(force_refresh=False):
         }
 
         selected_id = st.session_state.selected_chat_file_id
-        if selected_id is not None and str(selected_id) not in available_ids:
+
+        if (
+            selected_id is not None
+            and str(selected_id) not in available_ids
+        ):
             st.session_state.selected_chat_file_id = None
             st.session_state.chat_messages = []
 
     except requests.exceptions.RequestException as exc:
-        st.session_state.chat_error = (
-            f"Could not load Markdown files: {exc}"
-        )
-    except (ValueError, KeyError, TypeError) as exc:
-        st.session_state.chat_error = (
-            f"Invalid document-list response: {exc}"
+        st.session_state.chat_error = show_user_friendly_error(
+            exc,
+            action="load your saved blogs",
         )
 
-
+    except (ValueError, KeyError, TypeError):
+        st.session_state.chat_error = (
+            "We couldn't load your saved blogs. "
+            "Please refresh and try again."
+        )
 
 
 @st.fragment(run_every="2s")
@@ -3153,10 +3805,10 @@ def poll_pending_chat_jobs():
     for job_id, job_data in pending_jobs:
 
         try:
-            response = requests.get(
+            response = api_request(
+                "GET",
                 f"{CHAT_API_URL}/jobs/{job_id}",
-                headers=api_headers(),
-                timeout=10,
+                timeout=30,
             )
 
             response.raise_for_status()
@@ -3164,7 +3816,6 @@ def poll_pending_chat_jobs():
 
             status = payload.get("status")
 
-            # Still waiting for the answer
             if status in {"queued", "processing"}:
                 continue
 
@@ -3174,7 +3825,6 @@ def poll_pending_chat_jobs():
                 file_id, []
             )
 
-            # Find the temporary assistant message
             for message in messages:
 
                 if message.get("job_id") == job_id:
@@ -3188,36 +3838,30 @@ def poll_pending_chat_jobs():
 
                     elif status == "failed":
                         message["content"] = (
-                            "Sorry, answer generation failed: "
-                            f"{payload.get('error') or 'Unknown error'}"
+                            "Sorry, we couldn't generate an answer. "
+                            "Please try asking your question again."
                         )
 
                     message["status"] = status
                     break
 
-            # Remove completed or failed job
-            st.session_state.pending_chat_jobs.pop(
-                job_id, None
-            )
+            st.session_state.pending_chat_jobs.pop(job_id, None)
 
-            # Refresh currently displayed conversation
-            if (
-                st.session_state.selected_chat_file_id == file_id
-            ):
+            if st.session_state.selected_chat_file_id == file_id:
                 st.session_state.chat_messages = messages
 
             completed_any = True
 
         except requests.exceptions.RequestException:
-            # Keep the job pending and retry during the next poll.
+            # Retry automatically during the next polling cycle.
             continue
 
         except (ValueError, KeyError, TypeError):
+            # Keep the job pending so the next poll can retry.
             continue
 
     if completed_any:
         st.rerun(scope="app")
-
 
 
 def send_chat_message(question):
@@ -3226,29 +3870,32 @@ def send_chat_message(question):
 
     if not selected_file_id:
         st.session_state.chat_error = (
-            "Please select a Markdown file first."
+            "Please select a saved blog before asking a question."
         )
         return
 
     question = question.strip()
+
+    if not question:
+        st.session_state.chat_error = (
+            "Please enter a question before sending."
+        )
+        return
 
     if st.session_state.get("chat_submission_in_progress", False):
         return
 
     st.session_state.chat_submission_in_progress = True
 
-    if not question:
-        return
-
     try:
-        response = requests.post(
+        response = api_request(
+            "POST",
             CHAT_API_URL,
             json={
                 "file_id": selected_file_id,
                 "question": question,
                 "top_k": 4,
             },
-            headers=api_headers(),
             timeout=(10, 30),
         )
 
@@ -3257,7 +3904,6 @@ def send_chat_message(question):
 
         job_id = payload["job_id"]
 
-        # Add the user's question to this document's history
         messages = st.session_state.chat_messages_by_file.setdefault(
             selected_file_id,
             [],
@@ -3268,7 +3914,6 @@ def send_chat_message(question):
             "content": question,
         })
 
-        # Add a temporary assistant message
         messages.append({
             "role": "assistant",
             "content": "Your answer is being generated...",
@@ -3276,25 +3921,24 @@ def send_chat_message(question):
             "status": payload.get("status", "queued"),
         })
 
-        # Track this job independently
         st.session_state.pending_chat_jobs[job_id] = {
             "file_id": selected_file_id,
             "question": question,
         }
 
-        # Update currently displayed messages
         st.session_state.chat_messages = messages
-
         st.session_state.chat_error = None
 
     except requests.exceptions.RequestException as exc:
-        st.session_state.chat_error = (
-            f"Could not submit chat question: {exc}"
+        st.session_state.chat_error = show_user_friendly_error(
+            exc,
+            action="send your question",
         )
 
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError):
         st.session_state.chat_error = (
-            f"Invalid chat submission response: {exc}"
+            "We couldn't send your question. "
+            "Please try again."
         )
 
     finally:
@@ -3328,11 +3972,15 @@ with st.container(key="markdown_assistant"):
         load_chat_documents()
 
         if st.session_state.chat_error:
-            st.error(st.session_state.chat_error)
+            show_temporary_error(
+                st.session_state.chat_error,
+                duration=3,
+            )
+            st.session_state.chat_error = None
 
         documents = st.session_state.chat_documents
 
-        if not documents:
+        if not documents and not st.session_state.chat_error:
             st.info(
                 "No saved Markdown files are available yet. "
                 "Generate a blog first, then refresh this list."
